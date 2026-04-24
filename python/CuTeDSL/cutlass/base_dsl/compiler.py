@@ -16,15 +16,10 @@ and executes it using MLIR's ExecutionEngine.
 """
 
 from typing import Sequence, Optional, Tuple, Callable
-import os
-import sys
 import inspect
 from .common import DSLRuntimeError, CudaDriverDependencyError
 from .utils.logger import log
 from .env_manager import EnvironmentVarManager
-
-_SCRIPT_PATH = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(_SCRIPT_PATH)
 
 from .._mlir import ir
 
