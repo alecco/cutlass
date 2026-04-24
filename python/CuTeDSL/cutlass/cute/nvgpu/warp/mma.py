@@ -493,6 +493,197 @@ def sm120_u8_broadcast_to_u32(x: Int32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def sm120_pack_u8_lownibbles_to_fp4x2_u32(
+    lo: Int32, hi: Int32, *, loc=None, ip=None
+) -> Int32:
+    """
+    Pack eight 8-bit containers into one FP4x2-per-byte register.
+
+    Each source byte contributes its low nibble. Adjacent source bytes become
+    the low and high nibbles of one destination byte.
+    """
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int32(lo).ir_value(loc=loc, ip=ip),
+                Int32(hi).ir_value(loc=loc, ip=ip),
+            ],
+            """{\n\t
+            .reg .u32 t, p;\n\t
+            and.b32 $0, $1, 15;\n\t
+            shr.u32 t, $1, 4;\n\t
+            and.b32 t, t, 240;\n\t
+            or.b32 $0, $0, t;\n\t
+            shr.u32 t, $1, 8;\n\t
+            and.b32 t, t, 3840;\n\t
+            or.b32 $0, $0, t;\n\t
+            shr.u32 t, $1, 12;\n\t
+            and.b32 t, t, 61440;\n\t
+            or.b32 $0, $0, t;\n\t
+            and.b32 p, $2, 15;\n\t
+            shr.u32 t, $2, 4;\n\t
+            and.b32 t, t, 240;\n\t
+            or.b32 p, p, t;\n\t
+            shr.u32 t, $2, 8;\n\t
+            and.b32 t, t, 3840;\n\t
+            or.b32 p, p, t;\n\t
+            shr.u32 t, $2, 12;\n\t
+            and.b32 t, t, 61440;\n\t
+            or.b32 p, p, t;\n\t
+            shl.b32 p, p, 16;\n\t
+            or.b32 $0, $0, p;\n\t
+            }""",
+            "=&r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def sm120_ldmatrix_b4x16_p64_x1(src: Tensor, *, loc=None, ip=None) -> Int32:
+    """
+    Load one SM120 ``ldmatrix`` ``.b4x16_p64`` register from shared memory.
+
+    ``src`` should be a per-thread source slice produced by
+    ``make_tiled_copy_A/B(...).get_slice(tidx).partition_S(...)``.
+    """
+    if src.memspace != cute.AddressSpace.smem:
+        raise ValueError("SM120 ldmatrix source must be shared-memory resident")
+
+    src_ptr = cute.domain_offset(0, src, loc=loc, ip=ip).iterator
+    if not isinstance(src_ptr, Pointer):
+        raise TypeError("SM120 ldmatrix source must have a pointer iterator")
+
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [src_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+            "ldmatrix.sync.aligned.m8n16.x1.shared.b8x16.b4x16_p64 {$0}, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def sm120_mxf4nvf4_ldmatrix_A_regs(
+    tiled_copy: Any,
+    tidx: Int32,
+    smem_view: Tensor,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Int32, Int32, Int32, Int32]:
+    """
+    Load and pack SM120 MXF4NVF4 A registers from padded ``b4x16_p64`` smem.
+
+    ``smem_view`` must use the padded logical layout consumed by
+    ``LdMatrix8x16x8bOp(unpack_bits=4)``.
+    """
+    src00 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 0)), smem_view, loc=loc, ip=ip)
+    )
+    src01 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((8, (0, 0)), smem_view, loc=loc, ip=ip)
+    )
+    src10 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 1)), smem_view, loc=loc, ip=ip)
+    )
+    src11 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((8, (0, 1)), smem_view, loc=loc, ip=ip)
+    )
+    src20 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 2)), smem_view, loc=loc, ip=ip)
+    )
+    src21 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((8, (0, 2)), smem_view, loc=loc, ip=ip)
+    )
+    src30 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 3)), smem_view, loc=loc, ip=ip)
+    )
+    src31 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((8, (0, 3)), smem_view, loc=loc, ip=ip)
+    )
+
+    return (
+        sm120_pack_u8_lownibbles_to_fp4x2_u32(
+            sm120_ldmatrix_b4x16_p64_x1(src00[None, None, 0], loc=loc, ip=ip),
+            sm120_ldmatrix_b4x16_p64_x1(src01[None, None, 0], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ),
+        sm120_pack_u8_lownibbles_to_fp4x2_u32(
+            sm120_ldmatrix_b4x16_p64_x1(src10[None, None, 0], loc=loc, ip=ip),
+            sm120_ldmatrix_b4x16_p64_x1(src11[None, None, 0], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ),
+        sm120_pack_u8_lownibbles_to_fp4x2_u32(
+            sm120_ldmatrix_b4x16_p64_x1(src20[None, None, 0], loc=loc, ip=ip),
+            sm120_ldmatrix_b4x16_p64_x1(src21[None, None, 0], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ),
+        sm120_pack_u8_lownibbles_to_fp4x2_u32(
+            sm120_ldmatrix_b4x16_p64_x1(src30[None, None, 0], loc=loc, ip=ip),
+            sm120_ldmatrix_b4x16_p64_x1(src31[None, None, 0], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ),
+    )
+
+
+@dsl_user_op
+def sm120_mxf4nvf4_ldmatrix_B_regs(
+    tiled_copy: Any,
+    tidx: Int32,
+    smem_view: Tensor,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Int32, Int32]:
+    """
+    Load and pack SM120 MXF4NVF4 B registers from padded ``b4x16_p64`` smem.
+    """
+    src0 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 0)), smem_view, loc=loc, ip=ip)
+    )
+    src1 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 1)), smem_view, loc=loc, ip=ip)
+    )
+    src2 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 2)), smem_view, loc=loc, ip=ip)
+    )
+    src3 = tiled_copy.get_slice(tidx).partition_S(
+        cute.domain_offset((0, (0, 3)), smem_view, loc=loc, ip=ip)
+    )
+
+    return (
+        sm120_pack_u8_lownibbles_to_fp4x2_u32(
+            sm120_ldmatrix_b4x16_p64_x1(src0[None, None, 0], loc=loc, ip=ip),
+            sm120_ldmatrix_b4x16_p64_x1(src1[None, None, 0], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ),
+        sm120_pack_u8_lownibbles_to_fp4x2_u32(
+            sm120_ldmatrix_b4x16_p64_x1(src2[None, None, 0], loc=loc, ip=ip),
+            sm120_ldmatrix_b4x16_p64_x1(src3[None, None, 0], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ),
+    )
+
+
+@dsl_user_op
 def sm120_mxf4nvf4_mma_ue4m3_inline_ptx(
     a0: Int32,
     a1: Int32,

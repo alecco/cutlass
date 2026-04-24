@@ -195,6 +195,63 @@ def _sm120_mxf4nvf4_ldmatrix_shift_bytes_kernel(out: cute.Tensor):
     out[tidx + 32] = cutlass.Float32(b_unpacked[0])
 
 
+@cute.kernel
+def _sm120_mxf4nvf4_ldmatrix_inline_ptx_kernel(out: cute.Tensor):
+    tidx, _, _ = cute.arch.thread_idx()
+
+    mma_op = warp.MmaMXF4NVF4Op(
+        cutlass.Float4E2M1FN, cutlass.Float32, cutlass.Float8E4M3FN
+    )
+    tiled_mma = cute.make_tiled_mma(mma_op)
+
+    smem_a = cute.make_tensor(
+        cute.arch.alloc_smem(cutlass.Int8, 16 * 64, alignment=16),
+        cute.make_layout((16, 64), stride=(64, 1)),
+    )
+    smem_b = cute.make_tensor(
+        cute.arch.alloc_smem(cutlass.Int8, 8 * 64, alignment=16),
+        cute.make_layout((8, 64), stride=(64, 1)),
+    )
+    _fill_b4x16_p64_smem(smem_a, 16)
+    _fill_b4x16_p64_smem(smem_b, 8)
+    cute.arch.barrier()
+
+    copy_atom = cute.make_copy_atom(
+        warp.LdMatrix8x16x8bOp(num_matrices=1, unpack_bits=4),
+        cutlass.Int8,
+    )
+    tiled_copy_a = cute.make_tiled_copy_A(copy_atom, tiled_mma)
+    tiled_copy_b = cute.make_tiled_copy_B(copy_atom, tiled_mma)
+    smem_a_view = _make_ldmatrix_smem_view(smem_a, 16)
+    smem_b_view = _make_ldmatrix_smem_view(smem_b, 8)
+    a0, a1, a2, a3 = warp.sm120_mxf4nvf4_ldmatrix_A_regs(
+        tiled_copy_a, tidx, smem_a_view
+    )
+    b0, b1 = warp.sm120_mxf4nvf4_ldmatrix_B_regs(
+        tiled_copy_b, tidx, smem_b_view
+    )
+    sf_reg = warp.sm120_u8_broadcast_to_u32(cutlass.Int32(0x38))
+    d0, d1, d2, d3 = warp.sm120_mxf4nvf4_mma_ue4m3_inline_ptx(
+        a0,
+        a1,
+        a2,
+        a3,
+        b0,
+        b1,
+        cutlass.Float32(0.0),
+        cutlass.Float32(0.0),
+        cutlass.Float32(0.0),
+        cutlass.Float32(0.0),
+        sf_reg,
+        sf_reg,
+    )
+
+    out[tidx * 4 + 0] = d0
+    out[tidx * 4 + 1] = d1
+    out[tidx * 4 + 2] = d2
+    out[tidx * 4 + 3] = d3
+
+
 @cute.jit
 def _launch_mma_unpack(out: cute.Tensor):
     _sm120_mxf4nvf4_mma_unpack_kernel(out).launch(
@@ -219,6 +276,13 @@ def _launch_inline_ptx(out: cute.Tensor):
 @cute.jit
 def _launch_ldmatrix_shift_bytes(out: cute.Tensor):
     _sm120_mxf4nvf4_ldmatrix_shift_bytes_kernel(out).launch(
+        grid=[1, 1, 1], block=[32, 1, 1]
+    )
+
+
+@cute.jit
+def _launch_ldmatrix_inline_ptx(out: cute.Tensor):
+    _sm120_mxf4nvf4_ldmatrix_inline_ptx_kernel(out).launch(
         grid=[1, 1, 1], block=[32, 1, 1]
     )
 
@@ -253,6 +317,11 @@ def test_sm120_mxf4nvf4_ldmatrix_shift_moves_fp4_codes():
         out[:64], torch.full_like(out[:64], 8.0), rtol=0, atol=0
     )
     torch.testing.assert_close(out[64:], torch.zeros_like(out[64:]), rtol=0, atol=0)
+
+
+def test_sm120_mxf4nvf4_ldmatrix_inline_ptx_accumulates_64():
+    out = _run_kernel(_launch_ldmatrix_inline_ptx)
+    torch.testing.assert_close(out, torch.full_like(out, 64.0), rtol=0, atol=0)
 
 
 def test_sm120_fp4_ldmatrix_unpack_atom_is_exported():

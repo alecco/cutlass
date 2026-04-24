@@ -27,6 +27,10 @@ __all__ = [
     "sm120_fp4_shift_A",
     "sm120_fp4_shift_B",
     "sm120_u8_broadcast_to_u32",
+    "sm120_pack_u8_lownibbles_to_fp4x2_u32",
+    "sm120_ldmatrix_b4x16_p64_x1",
+    "sm120_mxf4nvf4_ldmatrix_A_regs",
+    "sm120_mxf4nvf4_ldmatrix_B_regs",
     "sm120_mxf4nvf4_mma_ue4m3_inline_ptx",
     "mma_unpack",
     # copy.py
