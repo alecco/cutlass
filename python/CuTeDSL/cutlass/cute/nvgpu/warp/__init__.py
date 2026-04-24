@@ -26,6 +26,8 @@ __all__ = [
     "make_mxf4nvf4_sfb_fragment",
     "sm120_fp4_shift_A",
     "sm120_fp4_shift_B",
+    "sm120_u8_broadcast_to_u32",
+    "sm120_mxf4nvf4_mma_ue4m3_inline_ptx",
     "mma_unpack",
     # copy.py
     "LdMatrix8x8x16bOp",

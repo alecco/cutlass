@@ -15,7 +15,7 @@ from typing import Type, Any, List, Tuple, Union
 import enum
 from cutlass import cute
 from cutlass.base_dsl.arch import Arch
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cutlass_dsl import BaseDSL
 
 
@@ -30,6 +30,7 @@ from ...typing import (
     Float32,
     Boolean,
     Int8,
+    Int32,
     Numeric,
     Pointer,
 )
@@ -38,6 +39,7 @@ from ...typing import Tensor
 from ...atom import MmaOp, Trait, make_atom
 
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm
 import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass._mlir.dialects.cute_nvgpu as _cute_nvgpu_ir
 
@@ -468,6 +470,99 @@ def sm120_fp4_shift_B(
     See ``sm120_fp4_shift_A`` for the bit-position details.
     """
     _sm120_fp4_shift(atom, tensor, "B tensor", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def sm120_u8_broadcast_to_u32(x: Int32, *, loc=None, ip=None) -> Int32:
+    """
+    Broadcast the low 8 bits of ``x`` into all four bytes of a 32-bit register.
+    """
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(x).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .u32 t;\n\tand.b32 t, $1, 255;\n\tmul.lo.u32 $0, t, 0x01010101;\n\t}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def sm120_mxf4nvf4_mma_ue4m3_inline_ptx(
+    a0: Int32,
+    a1: Int32,
+    a2: Int32,
+    a3: Int32,
+    b0: Int32,
+    b1: Int32,
+    c0: Float32,
+    c1: Float32,
+    c2: Float32,
+    c3: Float32,
+    sfa0: Int32,
+    sfb0: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """
+    Issue the SM120 MXF4NVF4 UE4M3 block-scaled MMA through inline PTX.
+
+    This low-level helper accepts the native instruction registers directly:
+    four A registers, two B registers, four F32 accumulators, and one compact
+    E4M3 scale register for each operand. It is intended as an experimental
+    escape hatch for paths that already own SM120 register packing.
+    """
+    ret = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [
+            Int32(a0).ir_value(loc=loc, ip=ip),
+            Int32(a1).ir_value(loc=loc, ip=ip),
+            Int32(a2).ir_value(loc=loc, ip=ip),
+            Int32(a3).ir_value(loc=loc, ip=ip),
+            Int32(b0).ir_value(loc=loc, ip=ip),
+            Int32(b1).ir_value(loc=loc, ip=ip),
+            Float32(c0).ir_value(loc=loc, ip=ip),
+            Float32(c1).ir_value(loc=loc, ip=ip),
+            Float32(c2).ir_value(loc=loc, ip=ip),
+            Float32(c3).ir_value(loc=loc, ip=ip),
+            Int32(sfa0).ir_value(loc=loc, ip=ip),
+            Int32(sfb0).ir_value(loc=loc, ip=ip),
+        ],
+        """{\n\t
+        .reg .u16 bidA, tidA, bidB, tidB;\n\t
+        mov.u16 bidA, 0;\n\t
+        mov.u16 tidA, 0;\n\t
+        mov.u16 bidB, 0;\n\t
+        mov.u16 tidB, 0;\n\t
+        mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3
+        {$0, $1, $2, $3},
+        {$4, $5, $6, $7},
+        {$8, $9},
+        {$10, $11, $12, $13},
+        {$14},
+        {bidA, tidA},
+        {$15},
+        {bidB, tidB};\n\t
+        }""",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), ret, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), ret, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), ret, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), ret, [3], loc=loc, ip=ip)),
+    )
 
 
 @dsl_user_op

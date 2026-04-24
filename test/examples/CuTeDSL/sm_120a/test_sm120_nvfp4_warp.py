@@ -81,6 +81,34 @@ def _sm120_mxf4nvf4_gemm_sequence_kernel(out: cute.Tensor):
         out[tidx * acc_size + i] = acc[i]
 
 
+@cute.kernel
+def _sm120_mxf4nvf4_inline_ptx_kernel(out: cute.Tensor):
+    tidx, _, _ = cute.arch.thread_idx()
+
+    ab_reg = warp.sm120_u8_broadcast_to_u32(cutlass.Int32(0x22))
+    sf_reg = warp.sm120_u8_broadcast_to_u32(cutlass.Int32(0x38))
+
+    d0, d1, d2, d3 = warp.sm120_mxf4nvf4_mma_ue4m3_inline_ptx(
+        ab_reg,
+        ab_reg,
+        ab_reg,
+        ab_reg,
+        ab_reg,
+        ab_reg,
+        cutlass.Float32(0.0),
+        cutlass.Float32(0.0),
+        cutlass.Float32(0.0),
+        cutlass.Float32(0.0),
+        sf_reg,
+        sf_reg,
+    )
+
+    out[tidx * 4 + 0] = d0
+    out[tidx * 4 + 1] = d1
+    out[tidx * 4 + 2] = d2
+    out[tidx * 4 + 3] = d3
+
+
 @cute.jit
 def _make_ldmatrix_smem_view(smem: cute.Tensor, mn: cutlass.Constexpr[int]):
     return cute.make_tensor(
@@ -182,6 +210,13 @@ def _launch_gemm_sequence(out: cute.Tensor):
 
 
 @cute.jit
+def _launch_inline_ptx(out: cute.Tensor):
+    _sm120_mxf4nvf4_inline_ptx_kernel(out).launch(
+        grid=[1, 1, 1], block=[32, 1, 1]
+    )
+
+
+@cute.jit
 def _launch_ldmatrix_shift_bytes(out: cute.Tensor):
     _sm120_mxf4nvf4_ldmatrix_shift_bytes_kernel(out).launch(
         grid=[1, 1, 1], block=[32, 1, 1]
@@ -204,6 +239,11 @@ def test_sm120_mxf4nvf4_mma_unpack_accumulates_64():
 
 def test_sm120_mxf4nvf4_gemm_sequence_accumulates_64():
     out = _run_kernel(_launch_gemm_sequence)
+    torch.testing.assert_close(out, torch.full_like(out, 64.0), rtol=0, atol=0)
+
+
+def test_sm120_mxf4nvf4_inline_ptx_accumulates_64():
+    out = _run_kernel(_launch_inline_ptx)
     torch.testing.assert_close(out, torch.full_like(out, 64.0), rtol=0, atol=0)
 
 
