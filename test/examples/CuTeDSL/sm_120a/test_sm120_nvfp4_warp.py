@@ -82,6 +82,92 @@ def _sm120_mxf4nvf4_gemm_sequence_kernel(out: cute.Tensor):
 
 
 @cute.jit
+def _make_ldmatrix_smem_view(smem: cute.Tensor, mn: cutlass.Constexpr[int]):
+    return cute.make_tensor(
+        smem.iterator,
+        cute.make_layout((mn, (8, 4)), stride=(64, (1, 16))),
+    )
+
+
+@cute.jit
+def _fill_b4x16_p64_smem(smem: cute.Tensor, mn: cutlass.Constexpr[int]):
+    tidx, _, _ = cute.arch.thread_idx()
+
+    for i in cutlass.range_constexpr((mn * 64 + 31) // 32):
+        flat = tidx + i * 32
+        if flat < mn * 64:
+            smem[flat // 64, flat % 64] = cutlass.Int8(0)
+
+    for i in cutlass.range_constexpr((mn * 32 + 31) // 32):
+        flat = tidx + i * 32
+        if flat < mn * 32:
+            row = flat // 32
+            packed_k = flat - row * 32
+            group = packed_k // 8
+            in_group = packed_k - group * 8
+            smem[row, group * 16 + in_group] = cutlass.Int8(0x22)
+
+
+@cute.kernel
+def _sm120_mxf4nvf4_ldmatrix_shift_bytes_kernel(out: cute.Tensor):
+    tidx, _, _ = cute.arch.thread_idx()
+
+    mma_op = warp.MmaMXF4NVF4Op(
+        cutlass.Float4E2M1FN, cutlass.Float32, cutlass.Float8E4M3FN
+    )
+    tiled_mma = cute.make_tiled_mma(mma_op)
+
+    a_unpacked = cute.make_rmem_tensor(
+        tiled_mma.partition_shape_A((16, 64)), cutlass.Int8
+    )
+    b_unpacked = cute.make_rmem_tensor(
+        tiled_mma.partition_shape_B((8, 64)), cutlass.Int8
+    )
+
+    smem_a = cute.make_tensor(
+        cute.arch.alloc_smem(cutlass.Int8, 16 * 64, alignment=16),
+        cute.make_layout((16, 64), stride=(64, 1)),
+    )
+    smem_b = cute.make_tensor(
+        cute.arch.alloc_smem(cutlass.Int8, 8 * 64, alignment=16),
+        cute.make_layout((8, 64), stride=(64, 1)),
+    )
+    _fill_b4x16_p64_smem(smem_a, 16)
+    _fill_b4x16_p64_smem(smem_b, 8)
+    cute.arch.barrier()
+
+    copy_atom = cute.make_copy_atom(
+        warp.LdMatrix8x16x8bOp(num_matrices=1, unpack_bits=4),
+        cutlass.Int8,
+    )
+    tiled_copy_a = cute.make_tiled_copy_A(copy_atom, tiled_mma)
+    tiled_copy_b = cute.make_tiled_copy_B(copy_atom, tiled_mma)
+    a_copy_view = tiled_copy_a.retile(a_unpacked)
+    b_copy_view = tiled_copy_b.retile(b_unpacked)
+
+    cute.copy(
+        tiled_copy_a,
+        tiled_copy_a.get_slice(tidx).partition_S(_make_ldmatrix_smem_view(smem_a, 16))[
+            None, None, 0
+        ],
+        a_copy_view[None, None, 0],
+    )
+    warp.sm120_fp4_shift_A(tiled_mma, a_copy_view[None, None, 0])
+
+    cute.copy(
+        tiled_copy_b,
+        tiled_copy_b.get_slice(tidx).partition_S(_make_ldmatrix_smem_view(smem_b, 8))[
+            None, None, 0
+        ],
+        b_copy_view[None, None, 0],
+    )
+    warp.sm120_fp4_shift_B(tiled_mma, b_copy_view[None, None, 0])
+
+    out[tidx] = cutlass.Float32(a_unpacked[0])
+    out[tidx + 32] = cutlass.Float32(b_unpacked[0])
+
+
+@cute.jit
 def _launch_mma_unpack(out: cute.Tensor):
     _sm120_mxf4nvf4_mma_unpack_kernel(out).launch(
         grid=[1, 1, 1], block=[32, 1, 1]
@@ -91,6 +177,13 @@ def _launch_mma_unpack(out: cute.Tensor):
 @cute.jit
 def _launch_gemm_sequence(out: cute.Tensor):
     _sm120_mxf4nvf4_gemm_sequence_kernel(out).launch(
+        grid=[1, 1, 1], block=[32, 1, 1]
+    )
+
+
+@cute.jit
+def _launch_ldmatrix_shift_bytes(out: cute.Tensor):
+    _sm120_mxf4nvf4_ldmatrix_shift_bytes_kernel(out).launch(
         grid=[1, 1, 1], block=[32, 1, 1]
     )
 
@@ -112,6 +205,14 @@ def test_sm120_mxf4nvf4_mma_unpack_accumulates_64():
 def test_sm120_mxf4nvf4_gemm_sequence_accumulates_64():
     out = _run_kernel(_launch_gemm_sequence)
     torch.testing.assert_close(out, torch.full_like(out, 64.0), rtol=0, atol=0)
+
+
+def test_sm120_mxf4nvf4_ldmatrix_shift_moves_fp4_codes():
+    out = _run_kernel(_launch_ldmatrix_shift_bytes)
+    torch.testing.assert_close(
+        out[:64], torch.full_like(out[:64], 8.0), rtol=0, atol=0
+    )
+    torch.testing.assert_close(out[64:], torch.zeros_like(out[64:]), rtol=0, atol=0)
 
 
 def test_sm120_fp4_ldmatrix_unpack_atom_is_exported():

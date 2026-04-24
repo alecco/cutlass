@@ -29,6 +29,7 @@ from ...typing import (
     BFloat16,
     Float32,
     Boolean,
+    Int8,
     Numeric,
     Pointer,
 )
@@ -414,6 +415,59 @@ def _validate_sm120_block_scaled_atom(atom: cute.MmaAtom) -> MmaSM120BlockScaled
         raise ValueError("MXF4 scale vector size 32 requires Float8E8M0FNU scales")
 
     return op
+
+
+def _validate_sm120_mxf4nvf4_atom(atom: cute.MmaAtom) -> MmaMXF4NVF4Op:
+    op = _validate_sm120_block_scaled_atom(atom)
+    if not isinstance(op, MmaMXF4NVF4Op):
+        raise TypeError("SM120 FP4 shift helpers expect an MXF4NVF4 MMA atom")
+    return op
+
+
+def _sm120_fp4_shift(
+    atom: cute.MmaAtom, tensor: Tensor, name: str, *, loc=None, ip=None
+) -> None:
+    _validate_sm120_mxf4nvf4_atom(atom)
+    _require_rmem(tensor, name)
+
+    int8_tensor = cute.recast_tensor(tensor, Int8, loc=loc, ip=ip)
+    for i in range(cute.size(int8_tensor, loc=loc, ip=ip)):
+        int8_tensor[i] = (int8_tensor[i] << 2).to(Int8, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def sm120_fp4_shift_A(
+    atom: cute.MmaAtom,
+    tensor: Tensor,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """
+    Shift SM120 FP4 A operand registers from ldmatrix position to MMA position.
+
+    SM120 ``ldmatrix`` ``b4x16_p64`` unpack places the FP4 code in the low
+    nibble of each 8-bit container. ``MmaMXF4NVF4Op`` expects the code in the
+    middle of the byte, so the backing registers must be shifted left by two.
+    ``tensor`` may be an ldmatrix destination copy-view slice.
+    """
+    _sm120_fp4_shift(atom, tensor, "A tensor", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def sm120_fp4_shift_B(
+    atom: cute.MmaAtom,
+    tensor: Tensor,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """
+    Shift SM120 FP4 B operand registers from ldmatrix position to MMA position.
+
+    See ``sm120_fp4_shift_A`` for the bit-position details.
+    """
+    _sm120_fp4_shift(atom, tensor, "B tensor", loc=loc, ip=ip)
 
 
 @dsl_user_op

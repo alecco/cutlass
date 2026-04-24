@@ -24,6 +24,8 @@ __all__ = [
     "make_mxf4nvf4_sfb_layout",
     "make_mxf4nvf4_sfa_fragment",
     "make_mxf4nvf4_sfb_fragment",
+    "sm120_fp4_shift_A",
+    "sm120_fp4_shift_B",
     "mma_unpack",
     # copy.py
     "LdMatrix8x8x16bOp",
